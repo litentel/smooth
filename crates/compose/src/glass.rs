@@ -94,6 +94,8 @@ pub struct Glass {
     tint: SpriteVisual,
     shadow: SpriteVisual,
     rim: ShapeVisual,
+    /// Light that gathers just inside the edge, like the thick rim of a drop. Clipped to the shape.
+    edge: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
     pub content: ContainerVisual,
     /// Not clipped; its origin is the overlay's origin too.
@@ -109,6 +111,15 @@ pub struct Glass {
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
+
+/// The inner light of the edge is a few strokes on one outline, wide to narrow. The shape clips off
+/// the outer half of each, so what shows is 5, 2.5 and 1.25 pixels, and together they fade inwards.
+const EDGE_WIDTHS: [f32; 3] = [10.0, 5.0, 2.5];
+/// How much of the rim's brightness each of those strokes has.
+const EDGE_LIGHT: [f32; 3] = [0.45, 0.5, 0.7];
+/// A highlight is brightest where light would enter, top left, and again where it leaves, bottom right:
+/// (place along the diagonal, share of the brightness).
+const SPECULAR: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.3), (0.7, 0.22), (1.0, 0.8)];
 
 impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
@@ -144,6 +155,18 @@ impl Glass {
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
         }
+        let edge = c.CreateShapeVisual()?;
+        edge.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
+        let outline = c.CreateRoundedRectangleGeometry()?;
+        outline.StartAnimation(h!("Offset"), &pos2)?;
+        outline.StartAnimation(h!("Size"), &size)?;
+        outline.StartAnimation(h!("CornerRadius"), &radius)?;
+        for width in EDGE_WIDTHS {
+            let stroke = c.CreateSpriteShapeWithGeometry(&outline)?;
+            stroke.SetStrokeThickness(width)?;
+            edge.Shapes()?.Append(&stroke)?;
+        }
+        body.Children()?.InsertAtTop(&edge)?;
         let content = c.CreateContainerVisual()?;
         body.Children()?.InsertAtTop(&content)?;
         let above = c.CreateContainerVisual()?;
@@ -172,6 +195,7 @@ impl Glass {
             tint,
             shadow,
             rim,
+            edge,
             content,
             above,
             anchor: Cell::new((0.0, 0.0)),
@@ -208,7 +232,7 @@ impl Glass {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
                     // Raw blur washes colours out; put some life back.
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.75 } else { 1.5 });
                     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
@@ -247,12 +271,20 @@ impl Glass {
         tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
         self.tint.SetBrush(&tint)?;
 
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        // Light catches the rim at two opposite corners and leaves the sides between them dim.
+        let specular = |light: f32| -> Result<CompositionLinearGradientBrush> {
+            let b = c.CreateLinearGradientBrush()?;
+            b.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            b.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 })?;
+            for (at, share) in SPECULAR {
+                b.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(p.rim.alpha(p.rim.a * light * share)))?)?;
+            }
+            Ok(b)
+        };
+        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&specular(1.0)?)?;
+        for (i, light) in EDGE_LIGHT.into_iter().enumerate() {
+            self.edge.Shapes()?.GetAt(i as u32)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&specular(light)?)?;
+        }
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
@@ -263,6 +295,7 @@ impl Glass {
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;
+        self.edge.SetSize(s)?;
         self.content.Parent()?.cast::<Visual>()?.SetSize(s)
     }
 
